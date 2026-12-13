@@ -10,8 +10,8 @@
       },
       "AWSSDK.Core": {
         "type": "Transitive",
-        "resolved": "4.1.1.3",
-        "contentHash": "3RoXkLV9Fa9We4ZgafbWoBGhYGEeB9XJUWN7Nr0jTgQoJMhI6aIdv1QPZJ849/kl+udW/yiuRjSiA5VrU+S7bw==",
+        "resolved": "4.1.3.1",
+        "contentHash": "gF3nG2BIMzR/5SHHEyRVjfJ5Gann5X9W69MqAxeJhpNioaLuhl9q54PjJviWcBMullaoYA8pfBAFy6CJfzUFSw==",
         "dependencies": {
           "AWSSDK.Extensions.Numerics": "[4.1.0, 5.0.0)",
           "System.IO.Hashing": "11.0.0"
@@ -51,7 +51,7 @@
       "MSL.DynamoDbLite": {
         "type": "Project",
         "dependencies": {
-          "AWSSDK.DynamoDBv2": "[4.1.0.4, )",
+          "AWSSDK.DynamoDBv2": "[4.1.0.7, )",
           "Dapper": "[2.1.100, )",
           "Microsoft.Data.Sqlite": "[11.0.1, )",
           "Microsoft.Extensions.DependencyInjection.Abstractions": "[11.0.0, )",
@@ -62,11 +62,11 @@
       },
       "AWSSDK.DynamoDBv2": {
         "type": "CentralTransitive",
-        "requested": "[4.1.0.4, )",
-        "resolved": "4.1.0.4",
-        "contentHash": "XpeCv0xbb+7e7iiF5dNDQ0IAj1INmAW39I/mIe+jRdsPV2v+HKreY6j0x2m9OJYBgaiSIH2A3leD1/CrgohYzg==",
+        "requested": "[4.1.0.7, )",
+        "resolved": "4.1.0.7",
+        "contentHash": "gDheM/QGJ5pNefRmGsnz0OIsngxUQc94YI6C13hbbQKPhBa2Ygt4K8tmvKfSJ2S4vm095X01vCpufyuLXIzZ8A==",
         "dependencies": {
-          "AWSSDK.Core": "[4.1.1.3, 5.0.0)"
+          "AWSSDK.Core": "[4.1.3.1, 5.0.0)"
         }
       },
       "Dapper": {
