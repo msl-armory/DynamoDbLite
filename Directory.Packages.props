@@ -6,7 +6,7 @@
   <ItemGroup>
     <PackageVersion Include="AWSSDK.DynamoDBv2" Version="4.1.0.4" />
     <PackageVersion Include="Dapper" Version="2.1.100" />
-    <PackageVersion Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+    <PackageVersion Include="Microsoft.Data.Sqlite" Version="11.0.1" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.0" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="11.0.0" />
     <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.0" />
