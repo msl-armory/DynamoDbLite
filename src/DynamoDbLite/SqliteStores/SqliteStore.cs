@@ -129,6 +129,14 @@ internal abstract class SqliteStore
                 failure_message     TEXT,
                 client_token        TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS transfer_tokens (
+                operation       TEXT NOT NULL,
+                client_token    TEXT NOT NULL,
+                request_hash    TEXT NOT NULL,
+                operation_arn   TEXT NOT NULL,
+                PRIMARY KEY (operation, client_token)
+            );
             """);
 
         EnsureTtlEpochColumn(connection);
@@ -405,6 +413,23 @@ internal abstract class SqliteStore
         List<IndexDefinition>? lsiDefinitions,
         CancellationToken cancellationToken = default)
     {
+        using var connection = await OpenConnectionAsync(cancellationToken);
+        using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await CreateTableCoreAsync(connection, transaction, tableName, keySchema, attributeDefinitions,
+            provisionedThroughput, gsiDefinitions, lsiDefinitions);
+        await transaction.CommitAsync(cancellationToken);
+        InvalidateMetadata(tableName);
+    }
+
+    private static async Task CreateTableCoreAsync(
+        DbConnection connection, DbTransaction transaction,
+        string tableName,
+        List<KeySchemaElement> keySchema,
+        List<AttributeDefinition> attributeDefinitions,
+        ProvisionedThroughput? provisionedThroughput,
+        List<IndexDefinition>? gsiDefinitions,
+        List<IndexDefinition>? lsiDefinitions)
+    {
         var now = Timestamp.Now();
         var keySchemaJson = JsonSerializer.Serialize(keySchema.Select(static k =>
             new { k.AttributeName, KeyType = k.KeyType.Value }).ToList());
@@ -419,9 +444,6 @@ internal abstract class SqliteStore
             : "{}";
         var gsiJson = (gsiDefinitions ?? []).ToJson();
         var lsiJson = (lsiDefinitions ?? []).ToJson();
-
-        using var connection = await OpenConnectionAsync(cancellationToken);
-        using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
         // The key decides whether the table exists, so a create race has one winner.
         try
@@ -443,9 +465,6 @@ internal abstract class SqliteStore
 
         foreach (var idx in lsiDefinitions ?? [])
             await CreateIndexTableAsync(connection, tableName, idx.IndexName, transaction);
-
-        await transaction.CommitAsync(cancellationToken);
-        InvalidateMetadata(tableName);
     }
 
     internal async Task DeleteTableAsync(string tableName, CancellationToken cancellationToken = default)
@@ -1662,7 +1681,83 @@ internal abstract class SqliteStore
         await transaction.CommitAsync(cancellationToken);
     }
 
+    internal sealed record TransferStart(string Arn, string StartTime, bool IsReplay);
+
+    private sealed record TransferReplay(string Arn, string StartTime, string RequestHash);
+
+    private async Task<TransferStart> StartTransferAsync(
+        string operation, string? clientToken, string requestHash, string arn,
+        Func<DbConnection, DbTransaction, string, Task> create,
+        CancellationToken cancellationToken)
+    {
+        using var connection = await OpenConnectionAsync(cancellationToken);
+        // SQLite's immediate transaction serializes lookup and creation across connections and clients.
+        using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var now = DateTime.UtcNow;
+
+        if (!string.IsNullOrEmpty(clientToken))
+        {
+            var cutoff = now.AddHours(-8).ToString("O", CultureInfo.InvariantCulture);
+            var prior = await connection.QuerySingleOrDefaultAsync<TransferReplay>(
+                """
+                SELECT t.operation_arn AS Arn,
+                       COALESCE(e.start_time, i.start_time) AS StartTime,
+                       t.request_hash AS RequestHash
+                FROM transfer_tokens t
+                LEFT JOIN exports e ON t.operation = 'export' AND e.export_arn = t.operation_arn
+                LEFT JOIN imports i ON t.operation = 'import' AND i.import_arn = t.operation_arn
+                WHERE t.operation = @operation AND t.client_token = @clientToken
+                  AND (e.export_arn IS NOT NULL OR i.import_arn IS NOT NULL)
+                  AND (COALESCE(e.end_time, i.end_time) IS NULL OR COALESCE(e.end_time, i.end_time) > @cutoff)
+                """,
+                new { operation, clientToken, cutoff }, transaction);
+            if (prior is not null)
+            {
+                if (prior.RequestHash != requestHash)
+                {
+                    const string message = "The client token was already used with different parameters.";
+                    throw operation == "export"
+                        ? new ExportConflictException(message)
+                        : new IdempotentParameterMismatchException(message);
+                }
+
+                return new TransferStart(prior.Arn, prior.StartTime, IsReplay: true);
+            }
+        }
+
+        var startTime = now.ToString("O", CultureInfo.InvariantCulture);
+        await create(connection, transaction, startTime);
+        if (!string.IsNullOrEmpty(clientToken))
+        {
+            _ = await connection.ExecuteAsync(
+                """
+                INSERT INTO transfer_tokens (operation, client_token, request_hash, operation_arn)
+                VALUES (@operation, @clientToken, @requestHash, @arn)
+                ON CONFLICT (operation, client_token)
+                DO UPDATE SET request_hash = excluded.request_hash, operation_arn = excluded.operation_arn
+                """,
+                new { operation, clientToken, requestHash, arn }, transaction);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return new TransferStart(arn, startTime, IsReplay: false);
+    }
+
     // ── Export CRUD ─────────────────────────────────────────────────
+
+    internal Task<TransferStart> StartExportAsync(
+        string exportArn, string tableName, string format, string bucket, string prefix,
+        string? clientToken, string requestHash, CancellationToken cancellationToken) =>
+        StartTransferAsync("export", clientToken, requestHash, exportArn,
+            async (connection, transaction, startTime) =>
+            {
+                if (await connection.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(1) FROM tables WHERE table_name = @tableName",
+                    new { tableName }, transaction) == 0)
+                    throw Validation.TableNotFound(tableName);
+                _ = await InsertExportRecordAsync(connection, transaction, exportArn, tableName,
+                    format, bucket, prefix, startTime, clientToken);
+            }, cancellationToken);
 
     internal async Task CreateExportRecordAsync(
         string exportArn, string tableName, string format,
@@ -1670,13 +1765,18 @@ internal abstract class SqliteStore
         CancellationToken cancellationToken = default)
     {
         using var connection = await OpenConnectionAsync(cancellationToken);
-        _ = await connection.ExecuteAsync(
+        _ = await InsertExportRecordAsync(connection, null, exportArn, tableName, format, bucket, prefix, startTime, clientToken);
+    }
+
+    private static Task<int> InsertExportRecordAsync(
+        DbConnection connection, DbTransaction? transaction,
+        string exportArn, string tableName, string format, string bucket, string prefix, string startTime, string? clientToken) =>
+        connection.ExecuteAsync(
             """
             INSERT INTO exports (export_arn, table_name, export_format, s3_bucket, s3_prefix, start_time, client_token)
             VALUES (@exportArn, @tableName, @format, @bucket, @prefix, @startTime, @clientToken)
             """,
-            new { exportArn, tableName, format, bucket, prefix, startTime, clientToken });
-    }
+            new { exportArn, tableName, format, bucket, prefix, startTime, clientToken }, transaction);
 
     internal async Task UpdateExportStatusAsync(
         string exportArn, string status, string? endTime,
@@ -1768,20 +1868,38 @@ internal abstract class SqliteStore
 
     // ── Import CRUD ─────────────────────────────────────────────────
 
-    // Overridable so a test can fail recording an import after its table is created.
-    internal virtual async Task CreateImportRecordAsync(
-        string importArn, string tableName, string format, string compression,
-        string bucket, string prefix, string tableCreationJson, string startTime, string? clientToken,
-        CancellationToken cancellationToken = default)
+    internal async Task<TransferStart> StartImportAsync(
+        string importArn, string tableName, string format, string compression, string bucket, string prefix,
+        TableCreationParameters tableDefinition, List<IndexDefinition>? gsiDefinitions,
+        ProvisionedThroughput? provisionedThroughput, string? clientToken, string requestHash,
+        CancellationToken cancellationToken)
     {
-        using var connection = await OpenConnectionAsync(cancellationToken);
-        _ = await connection.ExecuteAsync(
+        var tableCreationJson = tableDefinition.ToJson();
+        var start = await StartTransferAsync("import", clientToken, requestHash, importArn,
+            async (connection, transaction, startTime) =>
+            {
+                await CreateTableCoreAsync(connection, transaction, tableName, tableDefinition.KeySchema,
+                    tableDefinition.AttributeDefinitions, provisionedThroughput, gsiDefinitions, null);
+                await CreateImportRecordAsync(connection, transaction, importArn, tableName, format, compression,
+                    bucket, prefix, tableCreationJson, startTime, clientToken);
+            }, cancellationToken);
+        if (!start.IsReplay)
+            InvalidateMetadata(tableName);
+        return start;
+    }
+
+    // Overridable so a test can fail recording an import and verify the table is rolled back.
+    internal virtual Task CreateImportRecordAsync(
+        DbConnection connection, DbTransaction transaction,
+        string importArn, string tableName, string format, string compression,
+        string bucket, string prefix, string tableCreationJson, string startTime, string? clientToken) =>
+        connection.ExecuteAsync(
             """
             INSERT INTO imports (import_arn, table_name, input_format, input_compression, s3_bucket, s3_key_prefix, table_creation_json, start_time, client_token)
             VALUES (@importArn, @tableName, @format, @compression, @bucket, @prefix, @tableCreationJson, @startTime, @clientToken)
             """,
-            new { importArn, tableName, format, compression, bucket, prefix, tableCreationJson, startTime, clientToken });
-    }
+            new { importArn, tableName, format, compression, bucket, prefix, tableCreationJson, startTime, clientToken },
+            transaction);
 
     internal async Task UpdateImportStatusAsync(
         string importArn, string status, string? endTime,

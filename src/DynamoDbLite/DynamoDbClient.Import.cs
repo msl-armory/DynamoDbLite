@@ -1,6 +1,5 @@
 using Amazon.DynamoDBv2;
 using Amazon.DynamoDBv2.Model;
-using DynamoDbLite.Serialization;
 using DynamoDbLite.SqliteStores;
 using DynamoDbLite.SqliteStores.Models;
 using System.Diagnostics.CodeAnalysis;
@@ -42,53 +41,72 @@ public sealed partial class DynamoDbClient
             ProvisionedThroughput = tableParams.ProvisionedThroughput,
             GlobalSecondaryIndexes = tableParams.GlobalSecondaryIndexes,
         };
-        _ = ValidateTableDefinition(createTableRequest);
+        var (gsiDefinitions, _) = ValidateTableDefinition(createTableRequest);
 
         var s3KeyPrefix = request.S3BucketSource.S3KeyPrefix ?? string.Empty;
         var format = "DYNAMODB_JSON";
-        var importArn = ExportHelper.GenerateImportArn(tableName);
-        var startTime = Timestamp.Now();
-
-        // The table is created before the import is recorded: a request whose table exists, or
-        // that loses a race to create it, is rejected with ResourceInUseException and, as in real
-        // DynamoDB, leaves no import behind.
-        _ = await CreateTableAsync(createTableRequest, cancellationToken);
-
-        // A failure to record the import removes the table, so a retry is not refused for it.
-        try
+        var throughput = IsOnDemand(tableParams.BillingMode) ? null : tableParams.ProvisionedThroughput;
+        var requestHash = string.IsNullOrEmpty(request.ClientToken) ? string.Empty : HashTransferRequest(new
         {
-            await store.CreateImportRecordAsync(
-                importArn, tableName, format, compression, s3Bucket, s3KeyPrefix,
-                tableParams.ToJson(), startTime, request.ClientToken, cancellationToken);
-        }
-        catch
-        {
-            await store.DeleteTableAsync(tableName, CancellationToken.None);
-            throw;
-        }
+            Bucket = s3Bucket,
+            Prefix = s3KeyPrefix,
+            request.S3BucketSource.S3BucketOwner,
+            Format = format,
+            Compression = compression,
+            request.InputFormatOptions,
+            TableName = tableName,
+            BillingMode = tableParams.BillingMode?.Value ?? "PROVISIONED",
+            KeySchema = OrderedImportKeys(tableParams.KeySchema),
+            Attributes = tableParams.AttributeDefinitions
+                .OrderBy(static definition => definition.AttributeName, StringComparer.Ordinal)
+                .Select(static definition => new { definition.AttributeName, AttributeType = definition.AttributeType.Value }),
+            Indexes = (tableParams.GlobalSecondaryIndexes ?? []).OrderBy(static index => index.IndexName, StringComparer.Ordinal)
+                .Select(static index => new
+                {
+                    index.IndexName,
+                    Keys = OrderedImportKeys(index.KeySchema),
+                    Projection = index.Projection?.ProjectionType?.Value ?? "ALL",
+                    Attributes = (index.Projection?.NonKeyAttributes ?? []).Order(StringComparer.Ordinal),
+                    index.ProvisionedThroughput,
+                    index.OnDemandThroughput,
+                    index.WarmThroughput
+                }),
+            tableParams.ProvisionedThroughput,
+            tableParams.OnDemandThroughput,
+            tableParams.SSESpecification,
+            tableParams.VectorIndexes
+        });
+        var start = await store.StartImportAsync(ExportHelper.GenerateImportArn(tableName),
+            tableName, format, compression, s3Bucket, s3KeyPrefix, tableParams,
+            gsiDefinitions, throughput, request.ClientToken, requestHash, cancellationToken);
 
         // Real DynamoDB completes the import server-side after responding, so the response always
         // reports IN_PROGRESS and the caller polls DescribeImport for the terminal status. There is
         // no server here, so the work runs inline and the record is already terminal by the time
         // the caller can poll. The reported status stays IN_PROGRESS for parity with the API shape.
-        await ExecuteImportAsync(importArn, tableParams, s3Bucket, s3KeyPrefix, compression);
+        if (!start.IsReplay)
+            await ExecuteImportAsync(start.Arn, tableParams, s3Bucket, s3KeyPrefix, compression);
 
         return new ImportTableResponse
         {
             ImportTableDescription = new ImportTableDescription
             {
-                ImportArn = importArn,
+                ImportArn = start.Arn,
                 ImportStatus = ImportStatus.IN_PROGRESS,
                 TableArn = SqliteStore.TableArn(tableName),
                 S3BucketSource = request.S3BucketSource,
                 InputFormat = InputFormat.DYNAMODB_JSON,
                 InputCompressionType = compression,
                 TableCreationParameters = request.TableCreationParameters,
-                StartTime = Timestamp.Parse(startTime)
+                StartTime = Timestamp.Parse(start.StartTime)
             },
             HttpStatusCode = System.Net.HttpStatusCode.OK
         };
     }
+
+    private static IOrderedEnumerable<KeySchemaElement> OrderedImportKeys(IEnumerable<KeySchemaElement> keys) =>
+        keys.OrderBy(static key => key.KeyType.Value, StringComparer.Ordinal)
+            .ThenBy(static key => key.AttributeName, StringComparer.Ordinal);
 
     private const string ItemValidationMessage =
         "Some of the items failed validation checks and were not imported. Please check CloudWatch error logs for more details.";
