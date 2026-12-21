@@ -1,0 +1,14 @@
+name: Dependabot lock refresh
+
+on: pull_request
+
+permissions: {}
+
+jobs:
+  refresh:
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+    uses: msl-armory/msl-armory/.github/workflows/dependabot-lock-refresh.yml@main
+    permissions:
+      contents: read
+    secrets:
+      LOCK_REFRESH_TOKEN: ${{ secrets.LOCK_REFRESH_TOKEN }}
