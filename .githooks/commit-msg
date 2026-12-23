@@ -1,0 +1,6 @@
+#!/bin/sh
+# A Fixes line closes its issue once the commit reaches the default branch.
+# Fixes N/A marks a change that has no issue.
+grep -Eq '^Fixes (([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+|N/A)[[:space:]]*$' "$1" && exit 0
+echo "Add a 'Fixes #N' line, or 'Fixes N/A' when there is no issue" >&2
+exit 1

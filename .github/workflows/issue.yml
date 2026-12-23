@@ -1,0 +1,30 @@
+name: Issue
+
+# A pull request names the issue it fixes on a Fixes line, so GitHub links the two and closes the issue on
+# merge, or says Fixes N/A. The base branch's commit-msg hook checks the body, so changing the hook in a pull
+# request doesn't change the check. Dependabot's pull requests have no issue, and a skipped job still passes
+# a required check.
+on:
+  pull_request:
+    branches: [ "main" ]
+    types: [ opened, edited, reopened, synchronize ]
+
+permissions:
+  contents: read
+
+jobs:
+  issue:
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        ref: ${{ github.event.pull_request.base.sha }}
+        persist-credentials: false
+
+    - name: The pull request names its issue
+      env:
+        BODY: ${{ github.event.pull_request.body }}
+      run: |
+        printf '%s\n' "$BODY" > "$RUNNER_TEMP/body"
+        sh .githooks/commit-msg "$RUNNER_TEMP/body"
