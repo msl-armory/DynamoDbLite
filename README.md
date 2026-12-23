@@ -67,3 +67,9 @@ For the operation-by-operation support matrix and limitations, see the [API Pari
 - [Wiki](https://github.com/msl-armory/DynamoDbLite/wiki) — usage guide, API reference, and behavior notes
 - [Decisions](docs/decisions/) — design rationale and phase status
 - [API Parity](https://github.com/msl-armory/DynamoDbLite/wiki/API-Parity) — what's supported, what's stubbed, what's out of scope
+
+## Contributing
+
+[CONTRIBUTING](https://github.com/msl-armory/DynamoDbLite/blob/main/CONTRIBUTING.md) says how to build and test DynamoDbLite, and what a pull request needs. Report a vulnerability privately, as [SECURITY](https://github.com/msl-armory/DynamoDbLite/blob/main/SECURITY.md) describes.
+
+[ARCHITECTURE](https://github.com/msl-armory/DynamoDbLite/blob/main/ARCHITECTURE.md) explains how the parts fit together. [GOVERNANCE](https://github.com/msl-armory/DynamoDbLite/blob/main/GOVERNANCE.md) says how decisions are made, and [ACCESSIBILITY](https://github.com/msl-armory/DynamoDbLite/blob/main/ACCESSIBILITY.md) says how to report a barrier. Everyone who takes part follows the [code of conduct](https://github.com/msl-armory/DynamoDbLite/blob/main/CODE_OF_CONDUCT.md).

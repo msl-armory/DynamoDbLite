@@ -1,0 +1,26 @@
+name: Accessibility barrier
+description: Something in DynamoDbLite or its docs is hard or impossible for you to use.
+body:
+  - type: markdown
+    attributes:
+      value: You never need to describe a disability or share personal information.
+  - type: textarea
+    id: task
+    attributes:
+      label: What you were trying to do, and what got in the way
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Where
+      description: The error message, the file or the doc page.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Your environment
+      description: Operating system, terminal, editor or browser, and any assistive technology.
+    validations:
+      required: false
