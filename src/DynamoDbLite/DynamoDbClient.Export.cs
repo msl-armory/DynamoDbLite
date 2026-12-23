@@ -2,7 +2,10 @@ using Amazon.DynamoDBv2;
 using Amazon.DynamoDBv2.Model;
 using DynamoDbLite.SqliteStores;
 using DynamoDbLite.SqliteStores.Models;
+using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
+using System.Security.Cryptography;
+using System.Text.Json;
 
 namespace DynamoDbLite;
 
@@ -19,42 +22,114 @@ public sealed partial class DynamoDbClient
 
         var tableName = SqliteStore.ExtractTableNameFromArn(request.TableArn);
 
-        if (!await store.TableExistsAsync(tableName, cancellationToken))
-            throw Validation.TableNotFound(tableName);
-
-        if (request.ExportFormat is not null
-            && request.ExportFormat != ExportFormat.DYNAMODB_JSON)
-            throw Validation.Error("Only DYNAMODB_JSON export format is supported");
+        var unsupportedFormat = request.ExportFormat is not null && request.ExportFormat != ExportFormat.DYNAMODB_JSON;
+        if (unsupportedFormat || request.S3Bucket is null)
+        {
+            // Preserve the missing-table error's precedence for invalid starts.
+            if (!await store.TableExistsAsync(tableName, cancellationToken))
+                throw Validation.TableNotFound(tableName);
+            if (unsupportedFormat)
+                throw Validation.Error("Only DYNAMODB_JSON export format is supported");
+        }
 
         var s3Bucket = request.S3Bucket ?? throw Validation.Error("S3Bucket is required");
         var s3Prefix = request.S3Prefix ?? string.Empty;
         var format = "DYNAMODB_JSON";
-        var exportArn = ExportHelper.GenerateExportArn(tableName);
-        var startTime = Timestamp.Now();
-
-        await store.CreateExportRecordAsync(
-            exportArn, tableName, format, s3Bucket, s3Prefix, startTime, request.ClientToken, cancellationToken);
+        var requestHash = string.IsNullOrEmpty(request.ClientToken)
+            ? string.Empty
+            : HashExportRequest(request, format, s3Bucket, s3Prefix);
+        var start = await store.StartExportAsync(ExportHelper.GenerateExportArn(tableName),
+            tableName, format, s3Bucket, s3Prefix, request.ClientToken, requestHash, cancellationToken);
 
         // Real DynamoDB completes the export server-side after responding, so the response always
         // reports IN_PROGRESS and the caller polls DescribeExport for the terminal status. There is
         // no server here, so the work runs inline and the record is already terminal by the time
         // the caller can poll. The reported status stays IN_PROGRESS for parity with the API shape.
-        await ExecuteExportAsync(exportArn, tableName, s3Bucket, s3Prefix, format, startTime);
+        if (!start.IsReplay)
+            await ExecuteExportAsync(start.Arn, tableName, s3Bucket, s3Prefix, format, start.StartTime);
 
         return new ExportTableToPointInTimeResponse
         {
             ExportDescription = new ExportDescription
             {
-                ExportArn = exportArn,
+                ExportArn = start.Arn,
                 ExportStatus = ExportStatus.IN_PROGRESS,
                 TableArn = request.TableArn,
                 ExportFormat = ExportFormat.DYNAMODB_JSON,
                 S3Bucket = s3Bucket,
                 S3Prefix = s3Prefix,
-                StartTime = Timestamp.Parse(startTime)
+                StartTime = Timestamp.Parse(start.StartTime)
             },
             HttpStatusCode = System.Net.HttpStatusCode.OK
         };
+    }
+
+    private static string HashExportRequest(ExportTableToPointInTimeRequest request, string format, string bucket, string prefix)
+    {
+        var filter = request.FilterSpecification;
+        using var filterValues = filter?.ExpressionAttributeValues is { Count: > 0 } values
+            ? JsonDocument.Parse(AttributeValueSerializer.Serialize(values))
+            : null;
+        return HashTransferRequest(new
+        {
+            request.TableArn,
+            Format = format,
+            Bucket = bucket,
+            Prefix = prefix,
+            request.ExportTime,
+            Type = request.ExportType?.Value ?? "FULL_EXPORT",
+            Filter = filter is null ? null : new
+            {
+                filter.KeyConditionExpression,
+                filter.FilterExpression,
+                filter.ProjectionExpression,
+                filter.ExpressionAttributeNames,
+                Values = filterValues?.RootElement
+            },
+            request.IncrementalExportSpecification,
+            request.S3BucketOwner,
+            Encryption = request.S3SseAlgorithm?.Value,
+            request.S3SseKmsKeyId
+        });
+    }
+
+    private static string HashTransferRequest<T>(T parameters)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using var writer = new Utf8JsonWriter(buffer);
+        WriteOrderedTransferJson(writer, JsonSerializer.SerializeToElement(parameters));
+        writer.Flush();
+        return Convert.ToHexString(SHA256.HashData(buffer.WrittenSpan));
+    }
+
+    // Property order in a request map is not significant. Keep array order unless the request
+    // projection explicitly orders that collection by its identifying key.
+    private static void WriteOrderedTransferJson(Utf8JsonWriter writer, JsonElement value)
+    {
+        if (value.ValueKind == JsonValueKind.Object)
+        {
+            writer.WriteStartObject();
+            using var properties = value.EnumerateObject();
+            foreach (var property in properties.OrderBy(static property => property.Name, StringComparer.Ordinal))
+            {
+                writer.WritePropertyName(property.Name);
+                WriteOrderedTransferJson(writer, property.Value);
+            }
+
+            writer.WriteEndObject();
+        }
+        else if (value.ValueKind == JsonValueKind.Array)
+        {
+            writer.WriteStartArray();
+            using var elements = value.EnumerateArray();
+            foreach (var element in elements)
+                WriteOrderedTransferJson(writer, element);
+            writer.WriteEndArray();
+        }
+        else
+        {
+            value.WriteTo(writer);
+        }
     }
 
     [SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Export failures are reported through the export record's FAILED status, matching the API contract, rather than thrown")]

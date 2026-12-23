@@ -1,3 +1,5 @@
+using System.Data.Common;
+
 namespace DynamoDbLite.Tests.Fixtures;
 
 // A working in-memory store that fails an import on demand, which real SQLite will not do to
@@ -6,6 +8,7 @@ internal sealed class ImportFaultStore(DynamoDbLiteOptions options, int failWrit
     : InMemoryTestStore(options)
 {
     private int writes;
+    private int failedRecord;
 
     internal override Task<string?> PutItemAsync(
         string tableName, string pk, string sk, string itemJson,
@@ -16,12 +19,12 @@ internal sealed class ImportFaultStore(DynamoDbLiteOptions options, int failWrit
             : base.PutItemAsync(tableName, pk, sk, itemJson, skNum, ttlEpoch, nowEpoch, cancellationToken);
 
     internal override Task CreateImportRecordAsync(
+        DbConnection connection, DbTransaction transaction,
         string importArn, string tableName, string format, string compression,
-        string bucket, string prefix, string tableCreationJson, string startTime, string? clientToken,
-        CancellationToken cancellationToken = default) =>
-        failImportRecord
+        string bucket, string prefix, string tableCreationJson, string startTime, string? clientToken) =>
+        failImportRecord && Interlocked.Exchange(ref failedRecord, 1) == 0
             ? throw new InvalidOperationException("simulated import record failure")
             : base.CreateImportRecordAsync(
-                importArn, tableName, format, compression, bucket, prefix, tableCreationJson, startTime, clientToken,
-                cancellationToken);
+                connection, transaction, importArn, tableName, format, compression, bucket, prefix, tableCreationJson,
+                startTime, clientToken);
 }

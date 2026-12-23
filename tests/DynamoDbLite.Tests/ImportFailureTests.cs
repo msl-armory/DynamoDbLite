@@ -66,10 +66,19 @@ public sealed class ImportFailureTests
         using var client = CreateClient(static o => new ImportFaultStore(o, failImportRecord: true));
         _ = await ImportTestsBase.WriteExportLayoutAsync(source, """{"Item":{"PK":{"S":"pk1"}}}""");
 
-        _ = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            client.ImportTableAsync(ImportTestsBase.ImportFrom(source, tableName), TestContext.Current.CancellationToken));
+        var request = ImportTestsBase.ImportFrom(source, tableName);
+        request.ClientToken = "record-failure";
+        var ct = TestContext.Current.CancellationToken;
+        _ = await Assert.ThrowsAsync<InvalidOperationException>(() => client.ImportTableAsync(request, ct));
 
-        var tables = await client.ListTablesAsync(new ListTablesRequest(), TestContext.Current.CancellationToken);
+        var tables = await client.ListTablesAsync(new ListTablesRequest(), ct);
         Assert.DoesNotContain(tableName, tables.TableNames);
+        Assert.Empty((await client.ListImportsAsync(new ListImportsRequest(), ct)).ImportSummaryList);
+
+        var retry = await client.ImportTableAsync(request, ct);
+        var described = await client.DescribeImportAsync(
+            new DescribeImportRequest { ImportArn = retry.ImportTableDescription.ImportArn }, ct);
+        Assert.Equal(ImportStatus.COMPLETED, described.ImportTableDescription.ImportStatus);
+        Assert.Equal(1, described.ImportTableDescription.ImportedItemCount);
     }
 }
